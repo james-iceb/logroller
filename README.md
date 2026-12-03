@@ -210,9 +210,13 @@ let mut logger = LogRollerBuilder::new("./logs", "graceful.log")
 ```
 
 - LogRoller provides graceful shutdown functionality to ensure proper cleanup of background operations: (default is `false`)
-- When `graceful_shutdown` is `true`, `flush()` waits for background compression threads to complete
+- When `graceful_shutdown` is `true`, `flush()` waits for this instance's queued rotation work to complete
 - When `graceful_shutdown` is `false` (default), `flush()` returns immediately without waiting
 - Setting to `false` prevents potential hangs during shutdown but may cause compression corruption
+
+## Background Worker Limit
+
+Post-rotation compression and cleanup use a process-wide worker pool shared by all `LogRoller` instances. The pool uses four worker threads by default. Set `LOGROLLER_THREAD_POOL_SIZE` to a positive integer to choose a different limit; the setting is read when the first rotation job is queued. Invalid or zero values use the default. The task queue is bounded, so writes may wait briefly when it is saturated.
 
 ## Performance Considerations 🚀
 

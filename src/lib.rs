@@ -44,6 +44,8 @@
 //!    Ok(())
 //! }
 //! ```
+mod thread_pool;
+
 use {
     chrono::{DateTime, FixedOffset, Local, NaiveTime, Timelike, Utc},
     flate2::write::GzEncoder,
@@ -53,8 +55,7 @@ use {
         fs::{self, DirEntry, Permissions},
         io::{self, Write as _},
         path::{Path, PathBuf},
-        sync::mpsc,
-        thread::JoinHandle,
+        sync::{Arc, Condvar, Mutex, PoisonError},
     },
 };
 
@@ -64,7 +65,7 @@ use xz2::write::XzEncoder;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
-/// A job sent to the background worker after each rotation.
+/// A job sent to the background pool after each rotation.
 ///
 /// Carries the path of the old log file and a clone of the metadata so the
 /// worker can compress, shift, and prune independently of the write path.
@@ -75,50 +76,98 @@ struct PostRotationJob {
     meta: LogRollerMeta,
 }
 
-/// Extract a human-readable message from a thread panic payload.
-fn join_error_to_string(payload: Box<dyn std::any::Any + Send>) -> String {
+struct RotationQueue {
+    state: Mutex<RotationQueueState>,
+    idle: Condvar,
+}
+
+struct RotationQueueState {
+    jobs: std::collections::VecDeque<PostRotationJob>,
+    running: bool,
+}
+
+impl RotationQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(RotationQueueState {
+                jobs: std::collections::VecDeque::new(),
+                running: false,
+            }),
+            idle: Condvar::new(),
+        }
+    }
+
+    fn enqueue(self: &Arc<Self>, job: PostRotationJob) {
+        let should_schedule = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.jobs.push_back(job);
+            if state.running {
+                false
+            } else {
+                state.running = true;
+                true
+            }
+        };
+
+        if !should_schedule {
+            return;
+        }
+
+        let queue = Arc::clone(self);
+        let result = thread_pool::ThreadPool::global().and_then(|pool| pool.submit(move || queue.process_jobs()));
+        if let Err(err) = result {
+            eprintln!("Failed to schedule log rotation work: {err}; processing synchronously");
+            self.process_jobs();
+        }
+    }
+
+    fn process_jobs(&self) {
+        loop {
+            let job = {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                match state.jobs.pop_front() {
+                    Some(job) => job,
+                    None => {
+                        state.running = false;
+                        self.idle.notify_all();
+                        return;
+                    }
+                }
+            };
+
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                job.meta.process_old_logs(&job.log_path)
+            })) {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => eprintln!(
+                    "Failed to process old log files for '{}': {}",
+                    job.log_path.display(),
+                    err
+                ),
+                Err(payload) => eprintln!(
+                    "Processing old log files for '{}' panicked: {}",
+                    job.log_path.display(),
+                    panic_payload_to_string(payload)
+                ),
+            }
+        }
+    }
+
+    fn wait_until_idle(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while state.running || !state.jobs.is_empty() {
+            state = self.idle.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+fn panic_payload_to_string(payload: Box<dyn std::any::Any + Send>) -> String {
     match payload.downcast::<String>() {
         Ok(message) => *message,
         Err(payload) => match payload.downcast::<&'static str>() {
             Ok(message) => (*message).to_string(),
             Err(_) => "unknown panic payload".to_string(),
         },
-    }
-}
-
-/// Background worker that processes [`PostRotationJob`]s.
-///
-/// Waits for jobs on the channel receiver. When a job arrives, it calls
-/// `process_old_logs`, then drains any accumulated backlog before going back
-/// to waiting. Exits after an idle timeout of 5 seconds or when the channel
-/// is disconnected.
-fn run_rotation_worker(rx: mpsc::Receiver<PostRotationJob>) {
-    const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
-    loop {
-        match rx.recv_timeout(IDLE_TIMEOUT) {
-            Ok(job) => {
-                if let Err(err) = job.meta.process_old_logs(&job.log_path) {
-                    eprintln!(
-                        "Failed to process old log files for '{}': {}",
-                        job.log_path.display(),
-                        err
-                    );
-                }
-                // Drain any backlog that piled up while we were working.
-                while let Ok(job) = rx.try_recv() {
-                    if let Err(err) = job.meta.process_old_logs(&job.log_path) {
-                        eprintln!(
-                            "Failed to process old log files for '{}': {}",
-                            job.log_path.display(),
-                            err
-                        );
-                    }
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => break,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        }
     }
 }
 
@@ -423,11 +472,8 @@ pub struct LogRoller {
     state: LogRollerState,
     /// The active log file.
     writer: fs::File,
-    /// Sender half of the post-rotation channel. Dropping this signals the
-    /// worker to drain and exit.
-    worker_tx: Option<mpsc::Sender<PostRotationJob>>,
-    /// Handle to the post-rotation background thread (spawned lazily).
-    worker_handle: Option<JoinHandle<()>>,
+    /// Per-instance ordered queue drained by the shared worker pool.
+    rotation_queue: Arc<RotationQueue>,
 }
 
 impl LogRoller {
@@ -459,58 +505,11 @@ impl LogRoller {
         None
     }
 
-    /// Submit a [`PostRotationJob`] to the background worker.
-    ///
-    /// If no worker is running (first rotation), one is spawned. If the worker
-    /// has exited (idle timeout), the old thread is reaped and a new one
-    /// started. The job is re-submitted so it is never silently dropped.
-    fn post_rotation(&mut self, log_path: PathBuf) {
-        let meta = self.meta.clone();
-
-        if let Some(tx) = self.worker_tx.take() {
-            match tx.send(PostRotationJob { log_path, meta }) {
-                Ok(()) => {
-                    self.worker_tx = Some(tx);
-                }
-                Err(mpsc::SendError(job)) => {
-                    // Worker exited — reap it.
-                    Self::join_worker(&mut self.worker_handle, "worker restart");
-                    // Spawn a fresh worker and retry with the recovered job.
-                    let (tx, rx) = mpsc::channel();
-                    self.worker_handle = Some(std::thread::spawn(move || run_rotation_worker(rx)));
-                    self.worker_tx = Some(tx.clone());
-                    if let Err(mpsc::SendError(job)) = tx.send(job) {
-                        eprintln!(
-                            "Failed to resubmit post-rotation job for '{}' after restarting worker",
-                            job.log_path.display()
-                        );
-                    }
-                }
-            }
-        } else {
-            // First rotation — spawn the worker.
-            let (tx, rx) = mpsc::channel();
-            self.worker_handle = Some(std::thread::spawn(move || run_rotation_worker(rx)));
-            self.worker_tx = Some(tx.clone());
-            if let Err(mpsc::SendError(job)) = tx.send(PostRotationJob { log_path, meta }) {
-                eprintln!(
-                    "Failed to submit post-rotation job for '{}' to a newly spawned worker",
-                    job.log_path.display()
-                );
-            }
-        }
-    }
-
-    /// Join the worker thread, logging any panic with a context label.
-    fn join_worker(handle: &mut Option<JoinHandle<()>>, context: &str) {
-        if let Some(h) = handle.take() {
-            if let Err(err) = h.join() {
-                eprintln!(
-                    "Rotation worker panicked during {context}: {}",
-                    join_error_to_string(err)
-                );
-            }
-        }
+    fn post_rotation(&self, log_path: PathBuf) {
+        self.rotation_queue.enqueue(PostRotationJob {
+            log_path,
+            meta: self.meta.clone(),
+        });
     }
 }
 
@@ -1498,8 +1497,7 @@ impl LogRollerBuilder {
                 ),
             },
             writer: self.meta.create_log_file(&curr_file_path)?,
-            worker_tx: None,
-            worker_handle: None,
+            rotation_queue: Arc::new(RotationQueue::new()),
         })
     }
 }
@@ -1511,8 +1509,8 @@ impl io::Write for LogRoller {
     ///
     /// Rotation happens **before** the write so messages land in the correct
     /// file for their time period. Post-rotation work (compression, archive
-    /// shifting, pruning) is always handed off to the background worker so it
-    /// never blocks the write path.
+    /// shifting, pruning) is handed off to the background pool. If its bounded
+    /// task queue is full, submitting work applies backpressure to the writer.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if let Some(new_log_path) = Self::should_rollover(&self.meta, &self.state, buf.len() as u64) {
             let old_log_path = self.state.curr_file_path.clone();
@@ -1554,16 +1552,13 @@ impl io::Write for LogRoller {
 
     /// Flush data to the kernel page cache.
     ///
-    /// When `graceful_shutdown` is enabled, this also drains the post-rotation
-    /// worker so all compression and pruning completes before returning.
+    /// When `graceful_shutdown` is enabled, this also waits for this instance's
+    /// queued post-rotation work to finish.
     fn flush(&mut self) -> io::Result<()> {
         self.writer.flush()?;
 
         if self.meta.graceful_shutdown {
-            // Drop the sender so the worker sees Disconnected, drains any
-            // remaining jobs, and exits.
-            self.worker_tx = None;
-            Self::join_worker(&mut self.worker_handle, "graceful flush");
+            self.rotation_queue.wait_until_idle();
         }
         Ok(())
     }
@@ -1578,11 +1573,8 @@ impl Drop for LogRoller {
             eprintln!("LogRoller: failed to flush writer on drop: {e}");
         }
 
-        // Signal the worker to drain and exit.
-        self.worker_tx = None;
-
         if self.meta.graceful_shutdown {
-            Self::join_worker(&mut self.worker_handle, "drop");
+            self.rotation_queue.wait_until_idle();
         }
     }
 }
